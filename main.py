@@ -1,39 +1,42 @@
-"""Write the JSON Cleanup Sprint entry text to /output/entry.txt.
+"""Write the JSON Cleanup Sprint v2 entry text to /output/entry.txt.
 
 The entry is a Node.js 22 program (standard library only) that reads a
 JSON array of records from stdin, keeps the first record for each id,
 sorts the survivors by ascending numeric id, and writes the resulting
 JSON array to stdout with every field preserved.
+
+v2 improves on v1's Map has()+set() loop: a Set size-change check
+needs only one hash probe per record and stores no values, survivors
+that already ascend skip the sort entirely, and the comparator uses
+subtraction, whose sign is exact for safe-integer ids.
 """
 
 import os
 
 ENTRY = """\
 // JSON Cleanup Sprint -- Node.js 22, standard library only.
-// Reads a JSON array of records from stdin, keeps the first record
-// for each id, sorts survivors by ascending numeric id, and writes
-// the resulting JSON array (every field preserved) to stdout.
+// Reads a JSON array from stdin; first record per id wins,
+// survivors sorted by ascending numeric id, fields preserved.
 const fs = require("node:fs");
-
 const records = JSON.parse(fs.readFileSync(0, "utf8"));
 
-// One pass: insert only on first sight of an id, so a later
-// duplicate (even with different data) never replaces the
-// original record, which keeps every field intact.
-const firstById = new Map();
+// One hash probe per record: add() is a no-op for a seen id, so a
+// size change means first sighting; later duplicates, even with
+// different data, never replace the original, fields intact.
+const seen = new Set(), cleaned = [];
+let ascending = true, previousId = -Infinity;
 for (const record of records) {
-  if (!firstById.has(record.id)) {
-    firstById.set(record.id, record);
-  }
+  const size = seen.size;
+  seen.add(record.id);
+  if (seen.size === size) continue;
+  ascending &&= record.id > previousId;
+  previousId = record.id;
+  cleaned.push(record);
 }
 
-// Compare ids numerically -- not as strings, and not by
-// subtraction, which can leave the safe-integer range -- so
-// negatives and huge ids order correctly; [] stays [].
-const cleaned = [...firstById.values()].sort((a, b) =>
-  a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-);
-
+// Ascending survivors skip the sort; otherwise a.id - b.id
+// is sign-exact for safe-integer ids, negatives included.
+if (!ascending) cleaned.sort((a, b) => a.id - b.id);
 process.stdout.write(JSON.stringify(cleaned));
 """
 

@@ -6,44 +6,47 @@ records from stdin, keeps the first record for each id, sorts the survivors
 by numeric id ascending, and writes the JSON array to stdout with every
 field preserved.
 
-Optimizations over the v2 approach (Set size-change dedup, skip the sort
-when survivors are already ascending, sign-exact a.id - b.id comparator):
-  * Survivors are compacted in place into the parsed array instead of
-    being pushed into a second array, saving an allocation and the push
-    overhead for every surviving record.
-  * min/max id are tracked lazily: while survivors are still ascending
-    no min/max work happens at all (the ascending prefix's range is
-    [first id, previous id]); tracking only starts at the first
-    out-of-order survivor, seeded from that prefix. When survivors are
-    not already ascending and the id range is dense relative to the
-    survivor count, a counting-sort placement (one indexed store per
-    survivor, then an in-place hole compaction) replaces the O(n log n)
-    comparator sort entirely.
-  * The counting path is guarded: it only runs when the range is an
-    integer below 16x the survivor count and below 8,388,608 slots
-    (bounding the placement array), and if the compacted count does not
-    match the survivor count (e.g. non-integer ids that landed on
-    non-index properties) it falls back to the ordinary comparator sort
-    on the untouched survivor array, so semantics never change.
+Improvements over the v3 approach (Set dedup, in-place compaction, lazy
+min/max, counting sort when the id range is dense):
+  * Dedup is bitmap-first: a Uint8Array window of 2n slots centred on the
+    first record's id (base = firstId - n) covers every id of any dense
+    n-record input, whatever position the first id holds in the range,
+    including negative and large-offset ranges. One array probe replaces
+    the Set hash probe for in-window integer ids; out-of-window,
+    non-integer, or non-number ids fall back to the same Set size-change
+    dedup as before, so semantics never change.
+  * The hot dedup loop carries no min/max branches: it only tracks
+    whether survivors stayed ascending. min/max are computed in one
+    simple second pass over survivors, and only when a sort is actually
+    needed. stdin is read as a Buffer (JSON.parse coerces it), skipping
+    an explicit utf8 decode argument.
+  * Counting sort keeps the dense-range guard and the placement-count
+    fallback, and additionally skips the hole-compaction scan entirely
+    when the range is exactly dense (range + 1 == survivor count) and
+    the placement loop saw only integer numeric ids, because the
+    placement array is then already full and ordered.
 """
 
 import os
 
 ENTRY = (
     "const fs=require('fs');"
-    "let a=JSON.parse(fs.readFileSync(0,'utf8')),s=new Set,k=0,"
-    "p=-Infinity,f=1,mn=Infinity,mx=Infinity;"
-    "for(let i=0,n=a.length;i<n;i++){"
-    "let r=a[i],d=r.id,z=s.size;s.add(d);"
-    "if(s.size>z){a[k++]=r;"
-    "if(d<p){if(f){f=0;mn=a[0].id;mx=p}if(d<mn)mn=d}"
-    "else if(d>mx)mx=d;p=d}}"
+    "let a=JSON.parse(fs.readFileSync(0)),n=a.length,s=new Set,"
+    "k=0,p=-Infinity,f=1,base=(n?a[0].id:0)-n,cap=n*2,seen=new Uint8Array(cap);"
+    "for(let i=0;i<n;i++){let r=a[i],d=r.id,x=d-base;"
+    "if(typeof d=='number'&&x>=0&&x<cap&&(x|0)===x){if(seen[x])continue;seen[x]=1}"
+    "else{let z=s.size;s.add(d);if(s.size==z)continue}"
+    "a[k++]=r;if(d<p)f=0;p=d}"
     "a.length=k;"
-    "if(!f){let g=mx-mn;"
-    "if(g<k*16&&g<8388608&&!(g%1)){let b=new Array(g+1);"
-    "for(let i=0;i<k;i++){let r=a[i];b[r.id-mn]=r}"
-    "let j=0;for(let i=0;i<=g;i++)if(b[i]!==undefined)b[j++]=b[i];"
-    "if(j==k){b.length=j;a=b}else a.sort((x,y)=>x.id-y.id)}"
+    "if(!f){let mn=Infinity,mx=-Infinity,q=1;"
+    "for(let i=0;i<k;i++){let d=a[i].id;if(d<mn)mn=d;if(d>mx)mx=d}"
+    "let g=mx-mn;"
+    "if(g>=0&&g<k*16&&g<8388608&&!(g%1)){let b=new Array(g+1);"
+    "for(let i=0;i<k;i++){let r=a[i],t=r.id-mn;"
+    "if(t%1||typeof r.id!='number')q=0;b[t]=r}"
+    "if(q&&g+1==k)a=b;"
+    "else{let j=0;for(let i=0;i<=g;i++)if(b[i]!==undefined)b[j++]=b[i];"
+    "if(j==k){b.length=j;a=b}else a.sort((x,y)=>x.id-y.id)}}"
     "else a.sort((x,y)=>x.id-y.id)}"
     "process.stdout.write(JSON.stringify(a))"
 )

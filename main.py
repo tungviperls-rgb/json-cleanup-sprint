@@ -4,52 +4,55 @@
 The entry is a Node.js 22 (stdlib only) program that reads a JSON array of
 records from stdin, keeps the first record for each id, sorts the survivors
 by numeric id ascending, and writes the JSON array to stdout with every
-field preserved.
+field preserved. Ids are safe integers (task guarantee), so the range
+arithmetic below is exact.
 
-Improvements over the v3 approach (Set dedup, in-place compaction, lazy
-min/max, counting sort when the id range is dense):
-  * Dedup is bitmap-first: a Uint8Array window of 2n slots centred on the
-    first record's id (base = firstId - n) covers every id of any dense
-    n-record input, whatever position the first id holds in the range,
-    including negative and large-offset ranges. One array probe replaces
-    the Set hash probe for in-window integer ids; out-of-window,
-    non-integer, or non-number ids fall back to the same Set size-change
-    dedup as before, so semantics never change.
-  * The hot dedup loop carries no min/max branches: it only tracks
-    whether survivors stayed ascending. min/max are computed in one
-    simple second pass over survivors, and only when a sort is actually
-    needed. stdin is read as a Buffer (JSON.parse coerces it), skipping
-    an explicit utf8 decode argument.
-  * Counting sort keeps the dense-range guard and the placement-count
-    fallback, and additionally skips the hole-compaction scan entirely
-    when the range is exactly dense (range + 1 == survivor count) and
-    the placement loop saw only integer numeric ids, because the
-    placement array is then already full and ordered.
+Design (v5, replacing v4's bitmap-window dedup):
+  * One first pass finds min/max id and whether ids are strictly
+    ascending. Strictly ascending input has no duplicates and is already
+    sorted, so it is written out untouched.
+  * Dense id range (below 16x the record count and below 8,388,608
+    slots): a placement array indexed by id - min is both the dedup
+    index (the first record wins its slot, later duplicates find it
+    filled) and the sorted output. When every slot filled, the array is
+    already the answer and the hole-compaction scan is skipped.
+  * Sparse id range: one Set pass keeps the first record per id
+    (size-change probe), compacting survivors in place, then a numeric
+    comparator sort. The comparator's sign is exact for safe integers.
+  * I/O: stdin is read as utf8 text and stdout written with one
+    synchronous write, which measured faster end to end than parsing a
+    Buffer and using process.stdout.write on 300k-record inputs.
 """
 
 import os
 
-ENTRY = (
-    "const fs=require('fs');"
-    "let a=JSON.parse(fs.readFileSync(0)),n=a.length,s=new Set,"
-    "k=0,p=-Infinity,f=1,base=(n?a[0].id:0)-n,cap=n*2,seen=new Uint8Array(cap);"
-    "for(let i=0;i<n;i++){let r=a[i],d=r.id,x=d-base;"
-    "if(typeof d=='number'&&x>=0&&x<cap&&(x|0)===x){if(seen[x])continue;seen[x]=1}"
-    "else{let z=s.size;s.add(d);if(s.size==z)continue}"
-    "a[k++]=r;if(d<p)f=0;p=d}"
-    "a.length=k;"
-    "if(!f){let mn=Infinity,mx=-Infinity,q=1;"
-    "for(let i=0;i<k;i++){let d=a[i].id;if(d<mn)mn=d;if(d>mx)mx=d}"
-    "let g=mx-mn;"
-    "if(g>=0&&g<k*16&&g<8388608&&!(g%1)){let b=new Array(g+1);"
-    "for(let i=0;i<k;i++){let r=a[i],t=r.id-mn;"
-    "if(t%1||typeof r.id!='number')q=0;b[t]=r}"
-    "if(q&&g+1==k)a=b;"
-    "else{let j=0;for(let i=0;i<=g;i++)if(b[i]!==undefined)b[j++]=b[i];"
-    "if(j==k){b.length=j;a=b}else a.sort((x,y)=>x.id-y.id)}}"
-    "else a.sort((x,y)=>x.id-y.id)}"
-    "process.stdout.write(JSON.stringify(a))"
-)
+ENTRY = """\
+// First record per id wins; survivors sorted by ascending id.
+const fs=require('fs');
+let a=JSON.parse(fs.readFileSync(0,'utf8')),n=a.length;
+let min=Infinity,max=-Infinity,prev=-Infinity,sorted=1;
+for(let i=0;i<n;i++){let id=a[i].id;
+if(id<min)min=id;if(id>max)max=id;
+if(id<=prev)sorted=0;prev=id;}
+if(!sorted){let range=max-min;
+if(range<n*16&&range<8388608){
+// Dense ids (safe integers, exact range): the placement array
+// is both the dedup index and the sorted output.
+let b=new Array(range+1),filled=0;
+for(let i=0;i<n;i++){let slot=a[i].id-min;
+if(b[slot]===undefined){b[slot]=a[i];filled++;}}
+if(filled<range+1){let j=0; // compact the holes
+for(let i=0;i<=range;i++)if(b[i]!==undefined)b[j++]=b[i];
+b.length=j;}
+a=b;
+}else{
+// Sparse ids: a Set keeps first records, then numeric sort.
+let seen=new Set,k=0;
+for(let i=0;i<n;i++){let size=seen.size;seen.add(a[i].id);
+if(seen.size>size)a[k++]=a[i];}
+a.length=k;a.sort((x,y)=>x.id-y.id);
+}}
+fs.writeSync(1,JSON.stringify(a))"""
 
 
 def main() -> None:
@@ -57,7 +60,7 @@ def main() -> None:
     if len(ENTRY) > 995 or len(raw) > 995:
         raise ValueError(
             f"entry too long: {len(ENTRY)} characters, {len(raw)} bytes "
-            "(limit 995 each)"
+            "(limit 995 each, gate is 1000)"
         )
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
